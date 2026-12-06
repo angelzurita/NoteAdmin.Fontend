@@ -13,6 +13,7 @@ import { DatePipe } from '@angular/common';
 import { forkJoin } from 'rxjs';
 
 import { FilesService } from '../../services/files.service';
+import { FileSrcDirective } from '../../directives/file-src.directive';
 import { StoredFile, StorageFolder, FolderContents } from '../../models/stored-file.model';
 
 interface BreadcrumbItem {
@@ -30,7 +31,7 @@ interface FlatFolderNode {
 @Component({
   selector: 'app-files-manager',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [FormsModule, DatePipe],
+  imports: [FormsModule, DatePipe, FileSrcDirective],
   templateUrl: './files-manager.html',
   styleUrl: './files-manager.css',
 })
@@ -198,10 +199,13 @@ export class FilesManagerComponent implements OnInit {
             folderId: this.activeFolderId(),
           })
           .subscribe({
-            next: (stored) =>
+            next: (stored) => {
+              // La lista guarda solo metadatos: el contenido se pide al abrir o mostrar el archivo
+              const { fileDataBase64: _contenido, ...meta } = stored;
               this.folderContents.update((prev) =>
-                prev ? { ...prev, documents: [...prev.documents, stored] } : prev,
-              ),
+                prev ? { ...prev, documents: [...prev.documents, meta] } : prev,
+              );
+            },
             error: (err) =>
               this.uploadError.set(err?.error?.message ?? `Error al subir "${file.name}"`),
           });
