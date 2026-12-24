@@ -248,10 +248,13 @@
           @for (file of visibleFiles(); track file.id) {
               <div class="file-card group">
                 <!-- Preview thumbnail -->
-                <div class="file-thumb" (click)="openPreview(file)">
+                <div class="file-thumb relative" (click)="openPreview(file)">
                   @if (isImage(file)) {
-                    <img [src]="dataUrl(file)" [alt]="file.fileName"
-                         class="h-full w-full object-cover transition-transform group-hover:scale-105"/>
+                    <!-- La lista no trae el contenido: appFileSrc pide la miniatura al endpoint del archivo al verse;
+                         mientras tanto se ve el icono -->
+                    <span class="text-4xl">{{ fileIcon(file) }}</span>
+                    <img [appFileSrc]="file.id" [alt]="file.fileName" loading="lazy" decoding="async"
+                         class="absolute inset-0 h-full w-full object-cover transition-transform group-hover:scale-105"/>
                   } @else {
                     <span class="text-4xl">{{ fileIcon(file) }}</span>
                   }
