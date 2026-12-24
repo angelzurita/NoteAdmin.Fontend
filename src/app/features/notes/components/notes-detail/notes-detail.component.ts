@@ -23,6 +23,7 @@ export class NotesDetailComponent implements OnInit {
 
   private noteId = '';
 
+
   ngOnInit(): void {
     this.noteId = this.route.snapshot.paramMap.get('id') ?? '';
     this.facade.loadOne(this.noteId);
@@ -38,5 +39,14 @@ export class NotesDetailComponent implements OnInit {
 
   retry(): void {
     this.facade.loadOne(this.noteId);
+  }
+
+  /** Note HTML (from the editor) for [innerHTML]: Angular's sanitizer removes scripts and handlers */
+  getFormattedContent(content: string): string {
+    if (!content) return '';
+    return content
+      .replace(/&nbsp;/g, ' ') // Reemplaza espacios duros
+      .replace(/\u00A0/g, ' ')
+      .trim();
   }
 }

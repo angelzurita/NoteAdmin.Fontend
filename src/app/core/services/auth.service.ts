@@ -1,63 +1,99 @@
 import { Injectable, inject, signal, computed } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
 import { Router } from '@angular/router';
+import { Observable, tap } from 'rxjs';
 
-import { AuthTokens, AuthUser, JwtPayload, LoginRequest } from '../models';
+import { AuthUser, JwtPayload, LoginRequest } from '../models';
+import { environment } from '../../../environments/environment';
+import { ConfigService } from './config.service';
 
 const ACCESS_TOKEN_KEY = 'access_token';
-const REFRESH_TOKEN_KEY = 'refresh_token';
+const NAME_CLAIM = 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name';
+const LAB_FRAGMENT = '#lab=';
+
+/** Decodes a JWT payload (base64url + UTF-8). Returns null if it is not a JWT. */
+export function decodeJwt(token: string): JwtPayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes)) as JwtPayload;
+  } catch {
+    return null;
+  }
+}
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
+  private readonly http = inject(HttpClient);
   private readonly router = inject(Router);
+  private readonly configService = inject(ConfigService);
   private readonly currentUser = signal<AuthUser | null>(null);
   private readonly tokenExpiration = signal<number>(0);
+  private redirecting = false;
 
   readonly user = this.currentUser.asReadonly();
-  readonly isAuthenticated = computed(() => {
-    const user = this.currentUser();
-    const exp = this.tokenExpiration();
-    return user !== null && exp > Date.now();
-  });
+  readonly isAuthenticated = computed(() => this.currentUser() !== null && this.tokenExpiration() > Date.now());
+
+  /** True when the server signs in with the lab account (no local form) */
+  get usesLabAccount(): boolean {
+    return this.configService.config().sso;
+  }
 
   constructor() {
+    this.takeTokenFromFragment();
     this.restoreSession();
   }
 
-  login(credentials: LoginRequest): boolean {
-    // --- Simulated JWT authentication ---
-    if (credentials.email === 'admin@notes.com' && credentials.password === 'admin123') {
-      const now = Date.now();
-      const expiresIn = 3600; // 1 hour in seconds
-      const payload: JwtPayload = {
-        sub: 'usr_001',
-        email: credentials.email,
-        name: 'Admin User',
-        iat: Math.floor(now / 1000),
-        exp: Math.floor(now / 1000) + expiresIn,
-      };
-      const fakeToken = this.encodeJwt(payload);
-      const tokens: AuthTokens = {
-        accessToken: fakeToken,
-        refreshToken: `refresh_${crypto.randomUUID()}`,
-        expiresIn,
-      };
-
-      this.storeTokens(tokens);
-      this.currentUser.set({ id: payload.sub, email: payload.email, name: payload.name });
-      this.tokenExpiration.set(now + expiresIn * 1000);
-      return true;
-    }
-    return false;
+  /** Local sign-in (only when the server does not use the lab account) */
+  login(credentials: LoginRequest): Observable<unknown> {
+    return this.http
+      .post<{ data?: { token?: string } }>(`${environment.apiUrl}/auth/login`, credentials)
+      .pipe(
+        tap((response) => {
+          const token = response?.data?.token;
+          if (!token || !this.applyToken(token)) {
+            throw new Error('No se recibió un token válido del servidor');
+          }
+        }),
+      );
   }
 
+  /** Goes to the lab account to sign in (it comes back with the token in the fragment) */
+  signInWithLabAccount(): void {
+    if (this.redirecting || typeof window === 'undefined') return;
+    this.redirecting = true;
+    window.location.assign('/auth/sso');
+  }
+
+  /** Closes the session here (server side) and, with the lab account, there too */
   logout(): void {
-    this.currentUser.set(null);
-    this.tokenExpiration.set(0);
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(ACCESS_TOKEN_KEY);
-      localStorage.removeItem(REFRESH_TOKEN_KEY);
+    const hadToken = !!this.getAccessToken();
+    const done = () => {
+      this.clearSession();
+      if (this.usesLabAccount && typeof window !== 'undefined') {
+        window.location.assign('/auth/salir');
+      } else {
+        this.router.navigate(['/auth/login']);
+      }
+    };
+    if (!hadToken) {
+      done();
+      return;
     }
-    this.router.navigate(['/auth/login']);
+    this.http.post(`${environment.apiUrl}/auth/logout`, null).subscribe({ next: done, error: done });
+  }
+
+  /** The session ended (401): sign in again */
+  sessionExpired(): void {
+    this.clearSession();
+    if (this.usesLabAccount) {
+      this.signInWithLabAccount();
+    } else {
+      this.router.navigate(['/auth/login']);
+    }
   }
 
   getAccessToken(): string | null {
@@ -65,43 +101,50 @@ export class AuthService {
     return localStorage.getItem(ACCESS_TOKEN_KEY);
   }
 
-  private storeTokens(tokens: AuthTokens): void {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
-    localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+  private clearSession(): void {
+    this.currentUser.set(null);
+    this.tokenExpiration.set(0);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(ACCESS_TOKEN_KEY);
+    }
+  }
+
+  /** The lab account callback redirects to /#lab=<token>: keep it and clean the address bar */
+  private takeTokenFromFragment(): void {
+    if (typeof window === 'undefined') return;
+    const hash = window.location.hash;
+    if (!hash.startsWith(LAB_FRAGMENT)) return;
+    const token = decodeURIComponent(hash.slice(LAB_FRAGMENT.length));
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    this.applyToken(token);
   }
 
   private restoreSession(): void {
     const token = this.getAccessToken();
-    if (!token) return;
-
-    const payload = this.decodeJwt(token);
-    if (!payload) return;
-
-    const expirationMs = payload.exp * 1000;
-    if (expirationMs <= Date.now()) {
-      this.logout();
-      return;
+    if (token && !this.applyToken(token)) {
+      this.clearSession();
     }
-
-    this.currentUser.set({ id: payload.sub, email: payload.email, name: payload.name });
-    this.tokenExpiration.set(expirationMs);
   }
 
-  private encodeJwt(payload: JwtPayload): string {
-    const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-    const body = btoa(JSON.stringify(payload));
-    const signature = btoa('simulated-signature');
-    return `${header}.${body}.${signature}`;
-  }
+  /** Validates the token locally (shape and expiry), stores it and sets the user */
+  private applyToken(token: string): boolean {
+    const claims = decodeJwt(token) as Record<string, unknown> | null;
+    if (!claims) return false;
 
-  private decodeJwt(token: string): JwtPayload | null {
-    try {
-      const parts = token.split('.');
-      if (parts.length !== 3) return null;
-      return JSON.parse(atob(parts[1])) as JwtPayload;
-    } catch {
-      return null;
+    const exp = Number(claims['exp']);
+    if (!Number.isFinite(exp) || exp * 1000 <= Date.now()) return false;
+
+    const str = (key: string) => (typeof claims[key] === 'string' ? (claims[key] as string) : '');
+    const email = str('email');
+    this.currentUser.set({
+      id: str('uid') || str('sub'),
+      email,
+      name: str(NAME_CLAIM) || str('name') || email,
+    });
+    this.tokenExpiration.set(exp * 1000);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ACCESS_TOKEN_KEY, token);
     }
+    return true;
   }
 }
